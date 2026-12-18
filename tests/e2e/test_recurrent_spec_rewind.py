@@ -11,9 +11,17 @@ pass without history that is then position-corrected. Runs over every registry m
 import pytest
 import torch
 
+from exllamav3.cache.cache import FP16_STATE_FORMAT, FP32_STATE_FORMAT
+from exllamav3.modules.gated_delta_net import GDNLayerState
 from testlib.graph import load_with_caches, unload_model
 
 MAX_HISTORY = 64
+DEFAULT_STATE, FP16_STATE, FP32_STATE = "default_state", "fp16_state", "fp32_state"
+CACHE_KWARGS = {
+    DEFAULT_STATE: {"max_history": MAX_HISTORY},
+    FP16_STATE: {"max_history": MAX_HISTORY, "recurrent_state_format": FP16_STATE_FORMAT},
+    FP32_STATE: {"max_history": MAX_HISTORY, "recurrent_state_format": FP32_STATE_FORMAT},
+}
 PROMPT = "The committee reviewed the proposal in detail and concluded that"
 
 
@@ -36,27 +44,29 @@ def loaded(model_id, model_registry, request):
     if not entry.available:
         pytest.skip(f"test model '{model_id}' not available")
     device = torch.device(request.config.getoption("--device"))
-    # Two caches: the default fp16-stored recurrent state (rounds on each store) and the fp32 one
-    _, model, caches, tok = load_with_caches(entry.path, device, [
-        {"max_history": MAX_HISTORY},
-        {"max_history": MAX_HISTORY, "recurrent_dtype": torch.float},
-    ])
+    _, model, caches, tok = load_with_caches(entry.path, device, CACHE_KWARGS.values())
     ids = tok.encode(PROMPT, add_bos = True)
     gen = torch.Generator().manual_seed(1)
     cont = torch.randint(100, 2000, (1, MAX_HISTORY + 2), generator = gen)
-    yield model, dict(zip(("fp16_state", "fp32_state"), caches)), ids, cont
+    caches_by_name = dict(zip(CACHE_KWARGS, caches))
+    yield model, caches_by_name, ids, cont
     unload_model(model)
 
 
 @pytest.mark.models("recurrent")
 @torch.inference_mode()
-@pytest.mark.parametrize("state", ["fp16_state", "fp32_state"])
+@pytest.mark.parametrize("state", [DEFAULT_STATE, FP16_STATE, FP32_STATE])
 @pytest.mark.parametrize("pass_len, rejected", [
     (5, 0), (5, 1), (5, 4),
     (MAX_HISTORY + 1, 0), (MAX_HISTORY + 1, 1), (MAX_HISTORY + 1, 30), (MAX_HISTORY + 1, MAX_HISTORY),
 ])
 def test_spec_pass_rewind_matches_plain(model_id, loaded, pass_len, rejected, state):
     model, caches, ids, cont = loaded
+    if state != DEFAULT_STATE and not any(
+        getattr(m, "layer_state_cls", None) is GDNLayerState and not getattr(m, "mamba2", False)
+        for m in model.get_recurrent_layers()
+    ):
+        pytest.skip(f"{state}: model has no GDN/KDA recurrent state")
     cache = caches[state]
     spec = cont[:, :pass_len]
     accepted = pass_len - rejected

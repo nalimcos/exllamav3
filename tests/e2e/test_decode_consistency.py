@@ -13,6 +13,7 @@ KL by orders of magnitude, far past either bound.
 
 import pytest
 
+from exllamav3.modules.gated_delta_net import GDNLayerState
 from testlib.e2e import assert_logits_agree, forward_logits, load_model, noise_floor, prefill_decode_logits
 
 pytestmark = [pytest.mark.models(), pytest.mark.slow]
@@ -20,12 +21,12 @@ pytestmark = [pytest.mark.models(), pytest.mark.slow]
 DECODE_STEPS = 32
 PROMPT_TOKENS = 256
 
-# The 8-bit cache adds its own (small) quantization error on top of the fp16-cache bound. The default fp16
-# recurrent state (recurrent models only) rounds the state once per decode step, which stays within that
-# bound; the fp32 state variant checks the other storage dtype
+# The 8-bit cache adds its own quantization error on top of the fp16-cache bound; the state variants cover the
+# default format (packed int12 / Mamba2 fp32) and explicit fp16 and fp32 storage.
 CACHE_VARIANTS = {
-    "fp16_cache": ([], 2e-3),
+    "default_state": ([], 2e-3),
     "q8_cache": (["-cq", "8"], 5e-3),
+    "fp16_state": (["-rsf", "fp16"], 2e-3),
     "fp32_state": (["-rs32"], 2e-3),
 }
 
@@ -44,8 +45,11 @@ ROLE_KL_FACTOR = {
 def test_decode_matches_forward(model_id, model_dir, variant, device):
     cache_args, abs_median_kl = CACHE_VARIANTS[variant]
     with load_model(model_dir, device, *cache_args) as lm:
-        if variant == "fp32_state" and not lm.model.caps.get("recurrent_states"):
-            pytest.skip("fp32 recurrent state: model has no recurrent layers")
+        if variant in ("fp16_state", "fp32_state") and not any(
+            getattr(m, "layer_state_cls", None) is GDNLayerState and not getattr(m, "mamba2", False)
+            for m in lm.model.get_recurrent_layers()
+        ):
+            pytest.skip(f"{variant}: model has no GDN/KDA recurrent state")
         ids = lm.encode(max_tokens = PROMPT_TOKENS)
         full = forward_logits(lm, ids)[0]
         floor = noise_floor(lm, ids, DECODE_STEPS, full)

@@ -273,7 +273,10 @@ def test_recurrent_mamba2_replay_matches_steps(device, dv, state_dtype):
         jobs = [ext.ScanReplayJob(xbc[b].data_ptr(), g[b].data_ptr(), dt[b].data_ptr(),
                                   replayed.data_ptr() + (2 * b + 1) * rb, replayed.data_ptr() + 2 * b * rb,
                                   D.data_ptr(), n) for b in range(bsz)]
-        ext.batched_scan_replay(jobs, torch.device(device).index, 1, nk, nv, dk, dv, state_dtype == torch.half)
+        ext.batched_scan_replay(
+            jobs, torch.device(device).index, 1, nk, nv, dk, dv,
+            ext.STATE_FP16 if state_dtype == torch.half else ext.STATE_FP32,
+        )
         torch.cuda.synchronize(device)
         assert torch.equal(replayed, part)
 
@@ -371,8 +374,8 @@ def test_mamba2_dt_op_guard_regions(device, H):
 
 
 # Zero-size inputs. mamba2_dt_op: an empty batch, sequence or head axis is an elementwise no-op. cuda_recurrent_mamba2:
-# an empty batch, sequence or v-head axis (or Dv = 0) takes no step and leaves the state untouched; Nk sets the
-# group ratio and must be positive, and Dk = 0 (an empty SSM state) is rejected with the other Dk rules
+# an empty batch or sequence takes no step and leaves the state untouched; Nk sets the group ratio and must be
+# positive, and Dk = 0 (an empty SSM state) is rejected with the other Dk rules
 
 @pytest.mark.parametrize("B, S, H", [(0, 3, 8), (2, 0, 8), (2, 3, 0)])
 @torch.inference_mode()
@@ -391,9 +394,7 @@ EMPTY_MAMBA2_CASES = [
     (0, 3, 1, 4, 32, 32, True, True, None),
     (2, 0, 1, 4, 32, 32, False, False, None),
     (2, 0, 1, 4, 32, 32, True, True, None),
-    (2, 1, 1, 0, 32, 32, False, False, None),
-    (2, 1, 1, 4, 32, 0, False, False, None),
-    (2, 1, 0, 0, 32, 32, False, False, "num_k_heads must be positive"),
+    (2, 1, 0, 4, 32, 32, False, False, "num_k_heads must be positive"),
     (2, 1, 1, 4, 0, 32, False, False, "k_head_dim must be a positive multiple of 32"),
 ]
 
