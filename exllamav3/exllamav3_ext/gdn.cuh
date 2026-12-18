@@ -1,9 +1,53 @@
 #pragma once
 
+#include <ATen/Tensor.h>
+#include <c10/util/Optional.h>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 class Graph;
+
+// Packed state widths. The array drives C++ dispatch and the Python tuple exported as gdn_supported_state_bits.
+constexpr int GDN_STATE_BITS[] = {6, 7, 8, 9, 10, 11, 12, 13};
+constexpr int GDN_STATE_BIT_COUNT = sizeof(GDN_STATE_BITS) / sizeof(GDN_STATE_BITS[0]);
+
+// Packed state codec contract:
+// Layout: [v head, 32-value k slice, 32-bit packed word, v element, 4 bytes]; one fp16 absmax scale
+//   per [v head, k slice, v element].
+// Levels: signed codes in [-bound, bound], bound = 2^(bits-1) - 1; slice peak pinned to +/-bound.
+// Scales: zero is the sentinel for zero/underflow/overflow slices.
+// Packing: little-endian fields in 32-bit words.
+// Rotation/version: GDN stores H32-rotated state, KDA raw; bump GDN_CODEC_VERSION on layout or
+//   level changes (the disk-cache fingerprint includes this value).
+constexpr int GDN_CODEC_VERSION = 6;
+
+constexpr int GDN_K_SLICE_SIZE = 32;
+constexpr int GDN_PACKING_WORD_BITS = 32;
+constexpr int GDN_MAX_HEAD_DIM = 256;
+// Public state formats: 0 = unpacked fp32, 1 = unpacked fp16, N = packed width N.
+constexpr int STATE_FP32 = 0, STATE_FP16 = 1;
+
+constexpr bool is_packed_width(int state_format)
+{
+    for (int bits : GDN_STATE_BITS)
+        if (bits == state_format) return true;
+    return false;
+}
+
+inline const char* gdn_scan_geometry_error(int64_t nk, int64_t nv, int64_t dk, int64_t dv)
+{
+    if (nk <= 0) return "num_k_heads must be positive";
+    if (nv < 0) return "num_v_heads must not be negative";
+    if (dv < 0) return "v_head_dim must not be negative";
+    if (nv % nk != 0) return "num_v_heads must be divisible by num_k_heads";
+    if (dk <= 0 || dk % GDN_K_SLICE_SIZE != 0) return "k_head_dim must be a positive multiple of 32";
+    if (dk > GDN_MAX_HEAD_DIM || dv > GDN_MAX_HEAD_DIM) return "head dims must be <= 256";
+    if (dk > 128 && dv >= 1 && dv <= 32) return "1 <= v_head_dim <= 32 requires k_head_dim <= 128";
+    return nullptr;
+}
+
+void check_gdn_scan_geometry(int64_t num_k_heads, int64_t num_v_heads, int64_t k_head_dim, int64_t v_head_dim);
 
 void gated_delta_net_fused_op
 (
@@ -46,7 +90,9 @@ void cuda_recurrent_gated_delta_rule
     int v_head_dim,
     const c10::optional<at::Tensor>& slots,
     bool history,
-    const c10::optional<at::Tensor>& slots_in = c10::nullopt
+    const c10::optional<at::Tensor>& slots_in = c10::nullopt,
+    const c10::optional<at::Tensor>& recurrent_scales = c10::nullopt,
+    int state_format = STATE_FP32
 );
 
 void cuda_recurrent_gated_delta_rule_gr
@@ -63,7 +109,21 @@ void cuda_recurrent_gated_delta_rule_gr
     const c10::optional<at::Tensor>& slots,
     bool history,
     const c10::optional<at::Tensor>& slots_in,
-    Graph* graph
+    Graph* graph,
+    const c10::optional<at::Tensor>& recurrent_scales = c10::nullopt,
+    int state_format = STATE_FP32
+);
+
+// Decode packed state row [nv, dk / 32, state_format, dv, 4] + scales [nv, dk / 32, dv] into fp32
+// [nv, dk, dv], or encode fp32 into the packed row (encode = true); GDN rows are H32-rotated, KDA rows raw.
+void gdn_state_convert
+(
+    at::Tensor& packed_state,
+    at::Tensor& scales,
+    at::Tensor& float_state,
+    int state_format,
+    bool rotate_h32,
+    bool encode
 );
 
 // Mamba2 discretization: dt = clamp(softplus(dt_raw + dt_bias), dt_min, dt_max), g = -exp(a_log) * dt
@@ -285,17 +345,21 @@ struct ScanReplayJob
     uintptr_t qkv;          // staged post-conv qkv rows of this batch row, [prefix, qkv_dim] bf16
     uintptr_t g;            // staged log decay, [prefix, heads] or [prefix, heads, dk] (KDA) fp32
     uintptr_t beta;         // staged beta / dt, [prefix, heads] bf16
-    uintptr_t base;         // state row read for the first token, fp32 or fp16 [heads, dk, dv]
-    uintptr_t scratch;      // state row written (first token from base, then in place)
+    uintptr_t base;         // input row: unpacked fp32/fp16 [heads, dk, dv] or packed [heads, dk / 32, bits, dv, 4]
+    uintptr_t scratch;      // output state row, same layout as base
     uintptr_t D;            // Mamba2 skip scales [heads] fp32, else 0
     int prefix;
     int tstride;            // staged rows between consecutive tokens: 1 for a pass staged (row, token),
                             // the batch size for one staged token-major, one step at a time
+    uintptr_t base_scales = 0;     // packed input row scales, else 0
+    uintptr_t scratch_scales = 0;  // packed output row scales, else 0
 
     ScanReplayJob() = default;
     ScanReplayJob(uintptr_t _qkv, uintptr_t _g, uintptr_t _beta, uintptr_t _base, uintptr_t _scratch,
-                  uintptr_t _D, int _prefix, int _tstride = 1) :
-        qkv(_qkv), g(_g), beta(_beta), base(_base), scratch(_scratch), D(_D), prefix(_prefix), tstride(_tstride) {}
+                  uintptr_t _D, int _prefix, int _tstride = 1,
+                  uintptr_t _base_scales = 0, uintptr_t _scratch_scales = 0) :
+        qkv(_qkv), g(_g), beta(_beta), base(_base), scratch(_scratch), D(_D), prefix(_prefix), tstride(_tstride),
+        base_scales(_base_scales), scratch_scales(_scratch_scales) {}
 };
 
 void batched_conv_rewind(std::vector<ConvRewindJob> const& jobs, int device_index);
@@ -313,14 +377,15 @@ struct RewindLayer
     uintptr_t beta;         // [rows, num_v_heads] bf16
     int qkv_dim;
     int g_dim;
-    uintptr_t state;        // pool [2 * slots, num_v_heads, k_head_dim, v_head_dim], fp32 or fp16
+    uintptr_t state;        // unpacked or packed state pool
     uintptr_t D;            // Mamba2 skip scales, else 0
     int kind;
     int num_k_heads;
     int num_v_heads;
     int k_head_dim;
     int v_head_dim;
-    bool state_half;
+    int state_format;
+    uintptr_t scales;       // packed state scale pool, else 0
 };
 
 // Rewind one sequence in every given layer after a speculative pass of last_history + 1 tokens, keeping
@@ -341,7 +406,7 @@ void rewind_recurrent_layers
     int scratch_row
 );
 
-// kind: 0 = gated delta rule, 1 = Mamba2, 2 = KDA (channelwise decay; requires 128x128 heads)
+// kind: 0 = gated delta rule, 1 = Mamba2, 2 = KDA (channelwise decay; requires a 32-divisible k head dim)
 void batched_scan_replay
 (
     std::vector<ScanReplayJob> const& jobs,
@@ -351,5 +416,5 @@ void batched_scan_replay
     int num_v_heads,
     int k_head_dim,
     int v_head_dim,
-    bool state_half = false     // the jobs' state rows hold fp16 elements (see state_ld in gdn.cu)
+    int state_format = STATE_FP32  // 0, 1, or packed width N
 );

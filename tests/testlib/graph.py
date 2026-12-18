@@ -51,12 +51,15 @@ def unload_model(model):
 
 
 def generate_with_logits(model, cache, tokenizer, prompts: list[str], max_new_tokens: int,
-                         max_batch_size: int = 4) -> list[tuple[list[int], list[torch.Tensor]]]:
+                         max_batch_size: int = 4, num_draft_tokens: int | None = None,
+                         ngram_match_min: int = 0) -> list[tuple[list[int], list[torch.Tensor]]]:
     """Greedy decode of all prompts as concurrent jobs; per job (tokens, [per-step logits before sampling]), at
-    most max_new_tokens each (fewer if the job stopped on EOS)"""
+    most max_new_tokens each (fewer if the job stopped on EOS). num_draft_tokens and ngram_match_min enable
+    n-gram drafting."""
     from exllamav3 import Generator, Job, ArgmaxSampler
     with torch.inference_mode():
-        gen = Generator(model = model, cache = cache, tokenizer = tokenizer, max_batch_size = max_batch_size)
+        gen = Generator(model = model, cache = cache, tokenizer = tokenizer, max_batch_size = max_batch_size,
+                        num_draft_tokens = num_draft_tokens, ngram_match_min = ngram_match_min)
         jobs = [
             Job(input_ids = tokenizer.encode(p, add_bos = True), max_new_tokens = max_new_tokens,
                 sampler = ArgmaxSampler(), return_logits = True)

@@ -203,6 +203,8 @@ MAMBA2_SHAPES = [
     (1, 2, 128, 200),
     (1, 2, 256, 64),
     (4, 4, 32, 256),
+    (1, 4, 128, 32),     # 32-lane geometry at k_head_dim <= 128
+    (1, 4, 160, 33),     # 128-lane geometry at k_head_dim > 128 with v_head_dim > 32
 ]
 
 
@@ -273,7 +275,10 @@ def test_recurrent_mamba2_replay_matches_steps(device, dv, state_dtype):
         jobs = [ext.ScanReplayJob(xbc[b].data_ptr(), g[b].data_ptr(), dt[b].data_ptr(),
                                   replayed.data_ptr() + (2 * b + 1) * rb, replayed.data_ptr() + 2 * b * rb,
                                   D.data_ptr(), n) for b in range(bsz)]
-        ext.batched_scan_replay(jobs, torch.device(device).index, 1, nk, nv, dk, dv, state_dtype == torch.half)
+        ext.batched_scan_replay(
+            jobs, torch.device(device).index, 1, nk, nv, dk, dv,
+            ext.STATE_FP16 if state_dtype == torch.half else ext.STATE_FP32,
+        )
         torch.cuda.synchronize(device)
         assert torch.equal(replayed, part)
 
@@ -293,10 +298,14 @@ def test_recurrent_mamba2_rejects(device):
     x48 = torch.zeros((bsz, seqlen, nv * dv + 2 * 48), dtype = torch.bfloat16, device = device)
     with pytest.raises(RuntimeError, match = "multiple of 32"):
         call(xbc = x48, dk = 48, state = torch.zeros((1, 2, nv, 48, dv), device = device))
-    with pytest.raises(RuntimeError, match = "Max head dim"):
+    with pytest.raises(RuntimeError, match = "head dims must be"):
         call(xbc = torch.zeros((bsz, seqlen, nv * 288 + 2 * dk), dtype = torch.bfloat16, device = device), dv = 288,
              state = torch.zeros((1, 2, nv, dk, 288), device = device),
              out = torch.empty((bsz, seqlen, nv, 288), dtype = torch.bfloat16, device = device))
+    with pytest.raises(RuntimeError, match = "1 <= v_head_dim <= 32 requires k_head_dim <= 128"):
+        call(xbc = torch.zeros((bsz, seqlen, nv * 32 + 2 * nk * 160), dtype = torch.bfloat16, device = device),
+             dk = 160, dv = 32, state = torch.zeros((1, 2, nv, 160, 32), device = device),
+             out = torch.empty((bsz, seqlen, nv, 32), dtype = torch.bfloat16, device = device))
     with pytest.raises(RuntimeError, match = "mixed_xbc must be"):
         call(xbc = xbc[..., :-1].contiguous())
     with pytest.raises(RuntimeError, match = "g must be"):
@@ -323,6 +332,16 @@ def test_recurrent_mamba2_rejects(device):
         call(slots = torch.zeros(2, dtype = torch.int32, device = device))
     with pytest.raises(RuntimeError, match = "same device"):
         call(slots = torch.zeros(1, dtype = torch.int32))
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float, torch.half], ids = ["fp32_state", "fp16_state"])
+@torch.inference_mode()
+def test_recurrent_mamba2_high_k_zero_v_is_noop(device, state_dtype):
+    nk, nv, dk, dv, bsz, seqlen = 2, 4, 160, 0, 2, 1
+    xbc, g, dt, D, state = _mamba2_inputs(device, bsz, seqlen, nk, nv, dk, dv, 2 * bsz, 0)
+    state = state.to(state_dtype); state0 = state.clone()
+    _mamba2_run(xbc, g, dt, D, state, None, False, nk, nv, dk, dv)
+    assert torch.equal(state, state0)
 
 
 @pytest.mark.parametrize("history", [False, True])
@@ -370,9 +389,8 @@ def test_mamba2_dt_op_guard_regions(device, H):
         assert (buf[:guard] == 777.0).all() and (buf[guard + n:] == 777.0).all()
 
 
-# Zero-size inputs. mamba2_dt_op: an empty batch, sequence or head axis is an elementwise no-op. cuda_recurrent_mamba2:
-# an empty batch, sequence or v-head axis (or Dv = 0) takes no step and leaves the state untouched; Nk sets the
-# group ratio and must be positive, and Dk = 0 (an empty SSM state) is rejected with the other Dk rules
+# Zero-size cases: mamba2_dt_op writes nothing for zero batch, sequence or head count.
+# cuda_recurrent_mamba2 validates its parameters first, then leaves the state untouched for zero v heads or v head dim.
 
 @pytest.mark.parametrize("B, S, H", [(0, 3, 8), (2, 0, 8), (2, 3, 0)])
 @torch.inference_mode()
@@ -392,9 +410,12 @@ EMPTY_MAMBA2_CASES = [
     (2, 0, 1, 4, 32, 32, False, False, None),
     (2, 0, 1, 4, 32, 32, True, True, None),
     (2, 1, 1, 0, 32, 32, False, False, None),
+    (2, 1, 1, 0, 32, 32, True, True, None),
     (2, 1, 1, 4, 32, 0, False, False, None),
     (2, 1, 0, 0, 32, 32, False, False, "num_k_heads must be positive"),
+    (2, 1, 2, 3, 32, 32, False, False, "num_v_heads must be divisible by num_k_heads"),
     (2, 1, 1, 4, 0, 32, False, False, "k_head_dim must be a positive multiple of 32"),
+    (2, 1, 1, 4, 32, 288, False, False, "head dims must be <= 256"),
 ]
 
 

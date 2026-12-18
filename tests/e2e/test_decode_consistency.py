@@ -20,12 +20,12 @@ pytestmark = [pytest.mark.models(), pytest.mark.slow]
 DECODE_STEPS = 32
 PROMPT_TOKENS = 256
 
-# The 8-bit cache adds its own (small) quantization error on top of the fp16-cache bound. The default fp16
-# recurrent state (recurrent models only) rounds the state once per decode step, which stays within that
-# bound; the fp32 state variant checks the other storage dtype
+# The 8-bit cache adds its own quantization error on top of the fp16-cache bound; the state variants cover the
+# default format (packed int12 / Mamba2 fp32) and explicit fp16 and fp32 storage.
 CACHE_VARIANTS = {
-    "fp16_cache": ([], 2e-3),
+    "default_state": ([], 2e-3),
     "q8_cache": (["-cq", "8"], 5e-3),
+    "fp16_state": (["-rsf", "fp16"], 2e-3),
     "fp32_state": (["-rs32"], 2e-3),
 }
 

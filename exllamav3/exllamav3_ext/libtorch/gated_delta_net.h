@@ -7,6 +7,7 @@
 namespace py = pybind11;
 #include "linear.h"
 #include "gated_rmsnorm.h"
+#include "../gdn.cuh"
 
 struct BC_GatedDeltaNet
 {
@@ -197,7 +198,7 @@ struct BC_GatedDeltaNetSplit
             std::unique_ptr<Graph> graph;
             int state_size = -1;
             int hist_stride = -1;
-            bool state_half = false;
+            int state_format = -1;
             bool conv_fused = false;
         };
         SlotGraph graphs[2];
@@ -372,7 +373,9 @@ struct BC_GatedDeltaNetSplit
         Slot& s,
         bool active_lora,
         Slot::SlotGraph& sg,
-        Graph* graph
+        Graph* graph,
+        const c10::optional<at::Tensor>& recurrent_scales = c10::nullopt,
+        int state_format = STATE_FP32
     );
 
     void run_bszN
@@ -385,7 +388,9 @@ struct BC_GatedDeltaNetSplit
         const at::Tensor& slots_scan,
         bool history,
         const c10::optional<at::Tensor>& slots_in,
-        bool use_lora = true
+        bool use_lora = true,
+        const c10::optional<at::Tensor>& recurrent_scales = c10::nullopt,
+        int state_format = STATE_FP32
     );
 };
 

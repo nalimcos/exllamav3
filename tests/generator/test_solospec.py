@@ -129,7 +129,7 @@ def test_gdn_state_discard_restores_conv_and_preserves_base_row(device, draft_wi
         kda = False,
         layer_idx = 0,
     )
-    layer_state = GDNLayerState(dummy_mod, max_batch_size = 1, max_history = max_history, cache_id = 1, state_dtype = torch.half)
+    layer_state = GDNLayerState(dummy_mod, max_batch_size = 1, max_history = max_history, cache_id = 1, state_format = ext.STATE_FP16)
     layer_state.alloc(device)
 
     # Seed initial committed conv tail and base recurrent row

@@ -21,6 +21,8 @@ import torch
 
 from ..constants import PAGE_SIZE
 from ..version import __version__
+from ..ext import exllamav3_ext as ext
+from ..cache.cache import state_format_packed
 from ..cache.recurrent import host_pool, new_checkpoint_handle
 from ..model.model_tp_fn import (
     mp_disk_layout, mp_disk_set_layout, mp_disk_write, mp_disk_read,
@@ -51,6 +53,7 @@ DISK_CACHE_FORMAT_VERSION = 2
 # Fingerprint: everything that changes the bytes of a page image or a checkpoint. A cache directory belongs to
 # exactly one fingerprint, so a requantized model, a different cache layer or bit width, a different draft cache
 # or a code change that alters K/V numerics (DISK_CACHE_FORMAT_VERSION) can never restore stale pages.
+# Packed state fingerprints include GDN_CODEC_VERSION, so a codec change invalidates packed checkpoints.
 # ---------------------------------------------------------------------------------------------------------------
 
 def model_identity(config) -> str:
@@ -86,6 +89,16 @@ def _layer_key(key, layer) -> str | None:
     return getattr(module, "key", None) or getattr(key, "key", None)
 
 
+def _recurrent_fingerprint_entry(key, layer) -> list:
+    entry = [
+        str(key), type(layer).__name__, layer.get_checkpoint_size(),
+        str(getattr(getattr(layer, "recurrent_state", None), "dtype", None)),
+    ]
+    if state_format_packed(getattr(layer, "state_format", None)):
+        entry.append(ext.GDN_CODEC_VERSION)
+    return entry
+
+
 def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> tuple[str, dict]:
     """(fingerprint, its inputs in clear) for page images in the canonical layout `canonical` (one entry per
     cache tensor: rows, row bytes, dtype, image offset), which does not depend on a tensor-parallel split"""
@@ -107,7 +120,7 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
                 for key, layer in cache.layers.items()
             ],
             "recurrent": [
-                [str(k), type(l).__name__, l.get_checkpoint_size(), str(getattr(getattr(l, "recurrent_state", None), "dtype", None))]
+                _recurrent_fingerprint_entry(k, l)
                 for k, l in (cache.get_all_recurrent_layers() if hasattr(cache, "get_all_recurrent_layers") else {}).items()
             ],
         }

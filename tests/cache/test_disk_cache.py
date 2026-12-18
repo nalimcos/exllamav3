@@ -19,13 +19,31 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from exllamav3.cache.cache import FP16_STATE_FORMAT, FP32_STATE_FORMAT
 from exllamav3.cache.recurrent import host_pool
+from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.generator.cpu_cache import CPUPageCache
-from exllamav3.generator.disk_cache import DiskPageCache
+from exllamav3.generator.disk_cache import DiskPageCache, cache_fingerprint
 from exllamav3.tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from testlib.cache import FakeCacheLayer, page, phash, PAGE_SIZE
+from testlib.gdn import MAX_SUPPORTED_STATE_BITS
 
 NUM_PAGES = 8
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("state_format,dtype", [
+    (FP32_STATE_FORMAT, torch.float), (FP16_STATE_FORMAT, torch.half), (MAX_SUPPORTED_STATE_BITS, torch.int8),
+], ids = ["fp32", "fp16", "packed"])
+def test_fingerprint_covers_packed_state_codec(state_format, dtype):
+    layer = SimpleNamespace(get_checkpoint_size = lambda: 4096, recurrent_state = SimpleNamespace(dtype = dtype),
+                            state_format = state_format)
+    cache_obj = SimpleNamespace(layers = {}, get_all_recurrent_layers = lambda: {"layer.a": layer})
+    _, parts = cache_fingerprint([cache_obj], [], 256)
+    expected = ["layer.a", "SimpleNamespace", 4096, str(dtype)]
+    if state_format == MAX_SUPPORTED_STATE_BITS:
+        expected.append(ext.GDN_CODEC_VERSION)
+    assert parts["caches"][0]["recurrent"] == [expected]
 
 
 @pytest.fixture(autouse = True)
@@ -171,12 +189,18 @@ def test_budget_evicts_tail_first_oldest_root_first(device, tmp_path):
 
 def test_state_round_trip_and_deferred_release(device, tmp_path):
     tier, disk, tensor = build(4, device, tmp_path)
+    g = torch.Generator(device = "cpu").manual_seed(0)
+    slices = 128 // ext.GDN_K_SLICE_SIZE
+    values = torch.randint(0, 256, (1, 1, 4, slices, MAX_SUPPORTED_STATE_BITS, 128, 4), generator = g).to(torch.int8)
+    scales = torch.randn((1, 1, 4, slices, 128), generator = g).half()
+    conv = torch.randn((32, 4), generator = g).bfloat16()
     stashed = {
         "position": 2048,
         "checkpoint_size": 4096,
         "layer.a": (torch.arange(16, dtype = torch.float32).reshape(1, 16), torch.ones(4, 3, dtype = torch.bfloat16)),
         "layer.b": [torch.full((8,), 3.0), torch.full((2, 2), 5.0)],
         "layer.c": torch.full((5,), 9, dtype = torch.int32),
+        "layer.packed": (values, scales, conv),
     }
     key = phash(7)
     released = []
@@ -195,7 +219,8 @@ def test_state_round_trip_and_deferred_release(device, tmp_path):
     back = disk2.read_state(key)
     assert back["position"] == 2048 and back["checkpoint_size"] == 4096
     assert isinstance(back["layer.a"], tuple) and isinstance(back["layer.b"], list)
-    for k in ("layer.a", "layer.b"):
+    assert isinstance(back["layer.packed"], tuple)
+    for k in ("layer.a", "layer.b", "layer.packed"):
         for a, b in zip(stashed[k], back[k]):
             assert a.dtype == b.dtype and torch.equal(a, b)
     assert torch.equal(stashed["layer.c"], back["layer.c"])

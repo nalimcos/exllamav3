@@ -5,11 +5,35 @@ speculative pass -- history -- reads each row's initial state from slots_in, wri
 untouched) and the vendored fla chunked prefill kernel (exllamav3.vendor.fla.chunk_gated_delta_rule), plus
 bit-reproducibility of the CUDA kernel and the rewind replay (ext.batched_scan_replay), which must reproduce the
 kernel's own state after the accepted prefix of a speculative pass bit for bit.
+
+The packed state conversion kernel is checked against an independent reference codec; the packed CUDA scan is
+checked for parity with the fp32 torch recurrence, and packed replay must match the kernel's own state and scales
+bit for bit.
 """
+import re
+from types import SimpleNamespace
+from typing import NamedTuple
+
 import pytest
 import torch
 
+from exllamav3.cache.cache import (
+    DEFAULT_STATE_FORMAT, FP32_STATE_FORMAT, FP16_STATE_FORMAT, RecurrentState, state_format_packed,
+)
 from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.modules.gated_delta_net_fn.gated_delta_rule import (
+    PACKED_STATE_CUDA_ERROR,
+    _read_packed_row,
+    _write_packed_row,
+    gated_delta_rule_fn,
+)
+from testlib.gdn import (
+    MIN_SUPPORTED_STATE_BITS, MAX_SUPPORTED_STATE_BITS, dequantize_pool, quantize_pool, rotate32,
+)
+
+CODEC_HEAD_DIM = 128
+REPLAY_KIND_GDN = 0
+REPLAY_KIND_KDA = 2
 
 
 def _l2norm(x: torch.Tensor, eps: float = 1e-6):
@@ -27,6 +51,7 @@ def _torch_gated_delta_rule(
     num_v_heads: int,
     k_head_dim: int,
     v_head_dim: int,
+    rotate_qk: bool = False,
 ):
     bsz, seqlen, _ = mixed_qkv.shape
     group = num_v_heads // num_k_heads
@@ -37,7 +62,11 @@ def _torch_gated_delta_rule(
     q, k, v = torch.split(mixed_qkv, [k_dim, k_dim, v_dim], dim = -1)
     q = _l2norm(q.float().view(bsz, seqlen, num_k_heads, k_head_dim))
     k = _l2norm(k.float().view(bsz, seqlen, num_k_heads, k_head_dim))
+    if rotate_qk:
+        q = rotate32(q)
+        k = rotate32(k)
     v = v.float().view(bsz, seqlen, num_v_heads, v_head_dim)
+    channelwise_g = g.dim() == 4
     g = g.float().exp()
     beta = beta.float()
 
@@ -54,9 +83,16 @@ def _torch_gated_delta_rule(
 
             for vh in range(num_v_heads):
                 kh = vh // group
-                kv_mem = (state[vh] * k[bi, t, kh].unsqueeze(-1)).sum(dim = -2)
-                v_t = v[bi, t, vh] - kv_mem * g[bi, t, vh]
-                next_state[vh] = state[vh] * g[bi, t, vh] + \
+                decay = g[bi, t, vh]
+                if channelwise_g:
+                    kv_mem = (state[vh] * k[bi, t, kh].unsqueeze(-1) * decay.unsqueeze(-1)).sum(dim = -2)
+                    v_t = v[bi, t, vh] - kv_mem
+                    state_decay = decay.unsqueeze(-1)
+                else:
+                    kv_mem = (state[vh] * k[bi, t, kh].unsqueeze(-1)).sum(dim = -2)
+                    v_t = v[bi, t, vh] - kv_mem * decay
+                    state_decay = decay
+                next_state[vh] = state[vh] * state_decay + \
                     k[bi, t, kh].unsqueeze(-1) * v_t.unsqueeze(-2) * beta[bi, t, vh]
                 out[bi, t, vh] = ((next_state[vh] * q[bi, t, kh].unsqueeze(-1)).sum(dim = -2) * scale).bfloat16()
 
@@ -78,6 +114,8 @@ def _run_cuda_gated_delta_rule(
     num_v_heads: int,
     k_head_dim: int,
     v_head_dim: int,
+    recurrent_scales: torch.Tensor | None = None,
+    state_format: int = FP32_STATE_FORMAT,
 ):
     out = torch.empty(
         (mixed_qkv.shape[0], mixed_qkv.shape[1], num_v_heads, v_head_dim),
@@ -85,6 +123,7 @@ def _run_cuda_gated_delta_rule(
         device = mixed_qkv.device,
     )
     state = recurrent_state.clone()
+    scales = recurrent_scales.clone() if recurrent_scales is not None else None
     slots_in = slots + 1 if history else None
     ext.cuda_recurrent_gated_delta_rule(
         mixed_qkv,
@@ -99,9 +138,11 @@ def _run_cuda_gated_delta_rule(
         slots,
         history,
         slots_in,
+        scales,
+        state_format,
     )
     torch.cuda.synchronize()
-    return out, state
+    return out, state, scales
 
 
 def _run_chunk_gated_delta_rule(
@@ -150,6 +191,8 @@ RECURRENT_SHAPES = [
     (2, 1024, 4, 8, 128, 128),
     (1, 2047, 2, 8, 128, 128),
     (1, 2049, 2, 8, 128, 128),
+    (2, 5, 1, 2, 160, 33),     # k > 128 takes the 128-lane geometry when v_head_dim > 32
+    (2, 5, 1, 2, 128, 32),     # k <= 128 allows the 32-lane geometry
 ]
 
 
@@ -190,6 +233,7 @@ def test_cuda_recurrent_gated_delta_rule_matches_torch(
         device = device,
     ) * 0.05).half().float()
     pool_in = recurrent_state.to(state_dtype)
+    state_format = FP32_STATE_FORMAT if state_dtype == torch.float else FP16_STATE_FORMAT
     slots = 2 * torch.arange(bsz, dtype = torch.int32, device = device) + 1
 
     ref_out, ref_state = _torch_gated_delta_rule(
@@ -204,7 +248,7 @@ def test_cuda_recurrent_gated_delta_rule_matches_torch(
         k_head_dim,
         v_head_dim,
     )
-    cuda_out, cuda_state = _run_cuda_gated_delta_rule(
+    cuda_out, cuda_state, _ = _run_cuda_gated_delta_rule(
         mixed_qkv,
         g,
         beta,
@@ -215,6 +259,7 @@ def test_cuda_recurrent_gated_delta_rule_matches_torch(
         num_v_heads,
         k_head_dim,
         v_head_dim,
+        state_format = state_format,
     )
 
     assert cuda_state.dtype == state_dtype
@@ -223,7 +268,8 @@ def test_cuda_recurrent_gated_delta_rule_matches_torch(
     torch.testing.assert_close(cuda_state, ref_state, rtol = 5e-2, atol = 5e-2)
     if state_dtype == torch.half:
         # One rounding of the final state: within fp16 precision of the fp32 scan
-        torch.testing.assert_close(cuda_state[slots.long()], ref_state[slots.long()], rtol = 2e-3, atol = 1e-4)
+        torch.testing.assert_close(cuda_state[slots.long()], ref_state[slots.long()],
+                                   rtol = 2e-3, atol = 1e-4)
     if history:
         # The base rows are left exactly as they were
         assert torch.equal(cuda_state[slots.long() + 1], recurrent_state[slots.long() + 1])
@@ -231,59 +277,342 @@ def test_cuda_recurrent_gated_delta_rule_matches_torch(
         assert torch.equal(cuda_state[slots.long() + 1], recurrent_state[slots.long() + 1])   # untouched neighbours
 
 
-@pytest.mark.parametrize(
-    "bsz,seqlen,num_k_heads,num_v_heads,k_head_dim,v_head_dim",
-    [
-        (3, 9, 2, 4, 64, 64),        # generic kernel
-        (2, 17, 4, 8, 128, 128),     # 128 kernel
-        (1, 65, 2, 8, 128, 128),     # 128 kernel, a long (suffix-match class) pass
-        (2, 9, 2, 4, 256, 256),      # generic, wide
-    ],
-)
-@pytest.mark.parametrize("layers", [1, 3, 50])
+BITS = tuple(ext.gdn_supported_state_bits)
+BITS_PARAMS = [pytest.param(b, id = f"int{b}") for b in BITS]
+PACKED_WIDTHS = (MIN_SUPPORTED_STATE_BITS, DEFAULT_STATE_FORMAT, MAX_SUPPORTED_STATE_BITS)
+# Codec-error tolerances in output steps and final-state steps.
+CODEC_OUTPUT_STEPS, CODEC_STATE_STEPS = 4, 2
+# A non-power-of-two scale whose nearest fp16 value rounds up, at an index inside a k slice.
+CODEC_SCALE, CODEC_PEAK_INDEX = 0.1100170612, 7
+
+CONVERT_GEOMETRIES = [
+    pytest.param(bits, geometry, rotate_h32,
+                 id = f"int{bits}_{'gdn' if rotate_h32 else 'kda'}_{geometry[1]}x{geometry[2]}_nv{geometry[0]}")
+    for geometry, widths in (((2, 64, 32), BITS), ((1, 32, 32), PACKED_WIDTHS),
+                             ((2, 160, 33), PACKED_WIDTHS), ((2, 256, 256), PACKED_WIDTHS))
+    for bits in widths
+    for rotate_h32 in (False, True)
+]
+
+
+def _convert(packed, scales, state, state_format, rotate_h32, encode):
+    ext.gdn_state_convert(
+        packed, scales, state, state_format = state_format, rotate_h32 = rotate_h32, encode = encode
+    )
+
+
+def _assert_convert_round_trip(packed_ref, scales_ref, decoded_ref, state_format, rotate_h32):
+    decoded = torch.empty(decoded_ref.shape, dtype = decoded_ref.dtype, device = decoded_ref.device)
+    _convert(packed_ref.clone(), scales_ref.clone(), decoded, state_format, rotate_h32, encode = False)
+    torch.testing.assert_close(decoded, decoded_ref, rtol = 2e-5, atol = 1e-7)
+    repacked, rescales = torch.zeros_like(packed_ref), torch.zeros_like(scales_ref)
+    _convert(repacked, rescales, decoded.clone(), state_format, rotate_h32, encode = True)
+    assert torch.equal(repacked, packed_ref) and torch.equal(rescales, scales_ref)
+
+
+@pytest.mark.parametrize("bits,geometry,rotate_h32", CONVERT_GEOMETRIES)
 @torch.inference_mode()
-def test_scan_replay_matches_kernel_prefix(device, bsz, seqlen, num_k_heads, num_v_heads, k_head_dim, v_head_dim, layers):
+def test_gdn_state_convert_matches_reference(device, bits, geometry, rotate_h32):
+    nv, dk, dv = geometry
+    torch.manual_seed(4100 + bits + 17 * nv + dk + dv)
+    state = torch.randn((nv, dk, dv), device = device) * 0.05
+    packed_ref, scales_ref = quantize_pool(state.unsqueeze(0).unsqueeze(0), bits, rotate_h32 = rotate_h32)
+    packed_ref, scales_ref = packed_ref[0, 0], scales_ref[0, 0]
+    packed, scales = torch.full_like(packed_ref, 0x5a), torch.full_like(scales_ref, -1.0)
+    _convert(packed, scales, state, bits, rotate_h32, encode = True)
+    torch.testing.assert_close(scales, scales_ref, rtol = 1e-3, atol = 1e-5)
+    decoded_ref = dequantize_pool(packed_ref[None, None], scales_ref[None, None], bits, rotate_h32 = rotate_h32)[0, 0]
+    decoded = torch.empty_like(state)
+    _convert(packed, scales, decoded, bits, rotate_h32, encode = False)
+    slice_scale = scales_ref.float().index_select(1, torch.arange(dk, device = device) // ext.GDN_K_SLICE_SIZE)
+    assert ((decoded - decoded_ref).abs() <= 2.0 * slice_scale / ((1 << (bits - 1)) - 1) + 1e-7).all()
+    _assert_convert_round_trip(packed_ref, scales_ref, decoded_ref, bits, rotate_h32)
+
+
+@pytest.mark.parametrize("bits", BITS_PARAMS)
+@torch.inference_mode()
+def test_gdn_state_convert_edge_values(device, bits):
+    nv, dk, dv = 2, 64, 32
+    states = []
+    for value in (0.0, 1e-9, 1e5, float("nan"), float("inf"), float("-inf"), -CODEC_SCALE, 1.5, -1.5):
+        state = torch.zeros((nv, dk, dv), device = device)
+        state[0, CODEC_PEAK_INDEX, 0] = value
+        states.append((f"scalar_{value}", state, abs(value) < 1e4))
+    # One 32-value slice with equal-magnitude opposite-sign peaks (strict > keeps the earlier peak)
+    # and non-finite values, plus a second slice with NaN / +inf / -inf.
+    tie_state = torch.zeros((nv, dk, dv), device = device)
+    for index, value in ((3, CODEC_SCALE), (11, -CODEC_SCALE), (35, float("nan")),
+                         (36, float("inf")), (37, float("-inf"))):
+        tie_state[0, index, 0] = value
+    states.append(("tie_nonfinite_slice", tie_state, True))
+    for rotate_h32 in (False, True):
+        for label, state, check_decode in states:
+            packed_ref, scales_ref = quantize_pool(state.unsqueeze(0).unsqueeze(0), bits, rotate_h32 = rotate_h32)
+            packed, scales = torch.full_like(packed_ref[0, 0], 0x33), torch.full_like(scales_ref[0, 0], -1.0)
+            _convert(packed, scales, state, bits, rotate_h32, encode = True)
+            assert torch.equal(packed, packed_ref[0, 0]), (rotate_h32, label)
+            assert torch.equal(scales, scales_ref[0, 0]), (rotate_h32, label)
+            # 1e5 overflows the fp16 scale, so only the encode result is checked for it.
+            if check_decode:
+                decoded_ref = dequantize_pool(packed_ref, scales_ref, bits, rotate_h32 = rotate_h32)[0, 0]
+                _assert_convert_round_trip(packed_ref[0, 0], scales_ref[0, 0], decoded_ref, bits, rotate_h32)
+
+
+@pytest.mark.nogpu
+def test_packed_row_convert_requires_cuda(monkeypatch):
+    import exllamav3.modules.gated_delta_net_fn.gated_delta_rule as gdn_rule
+
+    bits, nv, dk, dv = DEFAULT_STATE_FORMAT, 2, 64, 32
+    packed = torch.full((nv, dk // ext.GDN_K_SLICE_SIZE, bits, dv, 4), 0x33, dtype = torch.int8)
+    scales = torch.full((nv, dk // ext.GDN_K_SLICE_SIZE, dv), 0.5, dtype = torch.float16)
+    new_state = torch.full((1, nv, dk, dv), 0.25)
+    packed0, scales0, new_state0 = packed.clone(), scales.clone(), new_state.clone()
+
+    def fail(*args, **kwargs):
+        raise AssertionError("CPU tensors must not run the conversion path")
+
+    monkeypatch.setattr(gdn_rule, "ext", SimpleNamespace(gdn_state_convert = fail))
+    with monkeypatch.context() as m:
+        m.setattr(torch, "empty", fail)
+        with pytest.raises(RuntimeError, match = re.escape(PACKED_STATE_CUDA_ERROR)):
+            _read_packed_row(packed, scales, nv, dk, dv, bits, True)
+    with pytest.raises(RuntimeError, match = re.escape(PACKED_STATE_CUDA_ERROR)):
+        _write_packed_row(packed, scales, new_state, bits, True)
+    assert torch.equal(packed, packed0) and torch.equal(scales, scales0) and torch.equal(new_state, new_state0)
+
+
+@pytest.mark.parametrize("channelwise", [False, True], ids = ["gdn_state", "kda_state"])
+@pytest.mark.parametrize("bits", BITS_PARAMS)
+@torch.inference_mode()
+def test_gdn_state_convert_matches_scan_state(device, bits, channelwise):
+    nk, nv, dk, dv, seqlen = 2, 4, 64, 64, 5
+    torch.manual_seed(5200 + bits + (100 if channelwise else 0))
+    mixed_qkv = (torch.randn((1, seqlen, 2 * nk * dk + nv * dv), device = device) * 0.25).bfloat16()
+    g = torch.randn((1, seqlen, nv, dk) if channelwise else (1, seqlen, nv), device = device) * 0.5 - 1.0
+    beta = torch.sigmoid(torch.randn((1, seqlen, nv), device = device)).bfloat16()
+    rotate_h32 = not channelwise
+    packed, scales = quantize_pool(torch.randn((1, 1, nv, dk, dv), device = device) * 0.05, bits,
+                                   rotate_h32 = rotate_h32)
+    out = torch.empty((1, seqlen, nv, dv), dtype = torch.bfloat16, device = device)
+    ext.cuda_recurrent_gated_delta_rule(
+        mixed_qkv, g, beta, packed, out, nk, nv, dk, dv, None, False, None, scales, bits
+    )
+    torch.cuda.synchronize(device)
+    decoded = torch.empty((nv, dk, dv), dtype = torch.float, device = device)
+    _convert(packed[0, 0], scales[0, 0], decoded, bits, rotate_h32, encode = False)
+    decoded_ref = dequantize_pool(packed, scales, bits, rotate_h32 = rotate_h32)[0, 0]
+    torch.testing.assert_close(decoded, decoded_ref, rtol = 2e-5, atol = 1e-7)
+    _assert_convert_round_trip(packed[0, 0], scales[0, 0], decoded_ref, bits, rotate_h32)
+
+
+@pytest.mark.parametrize("bits", [DEFAULT_STATE_FORMAT, MAX_SUPPORTED_STATE_BITS], ids = ["int12", "int13"])
+@torch.inference_mode()
+def test_packed_state_zero_input_keeps_bytes(device, bits):
+    torch.manual_seed(34)
+    rotated = torch.zeros((1, 1, 1, CODEC_HEAD_DIM, CODEC_HEAD_DIM))
+    rotated[0, 0, 0, 0] = 1.0
+    rotated[0, 0, 0, 1:] = torch.randn(CODEC_HEAD_DIM - 1, CODEC_HEAD_DIM) * 0.05
+    values, scales = quantize_pool(rotated, bits)
+    expected = dequantize_pool(values, scales, bits)[0, 0].to(device)
+    packed, packed_scales = values[0:1].to(device), scales[0:1].to(device)
+    packed0, scales0 = packed.clone(), packed_scales.clone()
+    out = torch.empty((1, 1, 1, CODEC_HEAD_DIM), dtype = torch.bfloat16, device = device)
+    ext.cuda_recurrent_gated_delta_rule(
+        torch.zeros((1, 1, 3 * CODEC_HEAD_DIM), dtype = torch.bfloat16, device = device),
+        torch.zeros((1, 1, 1), device = device), torch.zeros((1, 1, 1), dtype = torch.bfloat16, device = device),
+        packed, out, 1, 1, CODEC_HEAD_DIM, CODEC_HEAD_DIM, None, False, None, packed_scales, bits,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(packed, packed0) and torch.equal(packed_scales, scales0) and not out.any()
+    torch.testing.assert_close(dequantize_pool(packed, packed_scales, bits)[0, 0], expected, rtol = 1e-5, atol = 1e-6)
+
+
+GEOMETRY_NK3_NV9_96 = (2, 9, 3, 9, 96, 96)
+GEOMETRY_NK16_NV32_96 = (1, 9, 16, 32, 96, 96)
+NARROW_DECODE_GEOMETRY = (1, 17, 4, 8, 128, 128)   # narrow decode scan
+
+# bsz, seqlen, num_k_heads, num_v_heads, dk, dv: head dims from 32 to 256, grouped heads and odd head counts.
+PACKED_GEOMETRIES = [
+    (1, 17, 1, 2, 32, 32),
+    (1, 17, 2, 4, 64, 128),
+    GEOMETRY_NK3_NV9_96,
+    GEOMETRY_NK16_NV32_96,
+    NARROW_DECODE_GEOMETRY,
+    (2, 9, 1, 2, 128, 32),     # 32-lane geometry at k_head_dim <= 128
+    (2, 9, 1, 2, 160, 33),     # 128-lane geometry at k_head_dim > 128 with v_head_dim > 32
+    (1, 9, 5, 10, 160, 160),
+    (2, 9, 4, 8, 256, 256),
+]
+KDA_PARITY_GEOMETRY = (1, 9, 2, 4, 128, 128)
+
+PACKED_MATRIX = [
+    pytest.param(bits, geometry, history, False,
+                 id = f"int{bits}_{geometry[4]}x{geometry[5]}_nk{geometry[2]}_nv{geometry[3]}"
+                      f"{'_hist' if history else ''}")
+    for geometry, bits in ([(geometry, DEFAULT_STATE_FORMAT) for geometry in PACKED_GEOMETRIES] +
+                           [(NARROW_DECODE_GEOMETRY, b) for b in PACKED_WIDTHS if b != DEFAULT_STATE_FORMAT])
+    for history in (False, True)
+] + [
+    pytest.param(bits, KDA_PARITY_GEOMETRY, False, True,
+                 id = f"kda_int{bits}_{KDA_PARITY_GEOMETRY[4]}x{KDA_PARITY_GEOMETRY[5]}_nk{KDA_PARITY_GEOMETRY[2]}"
+                      f"_nv{KDA_PARITY_GEOMETRY[3]}")
+    for bits in PACKED_WIDTHS
+]
+
+
+def _check_packed_recurrent_parity(device, bits, geometry, history, channelwise):
+    """Packed CUDA scan vs fp32 torch scan; GDN stores H32-rotated state, KDA stores unrotated state."""
+    torch.manual_seed(4321)
+    bsz, seqlen, nk, nv, dk, dv = geometry
+    rotate_h32 = not channelwise
+    num_slots = 2 * bsz + 2
+    mixed_qkv = (torch.randn((bsz, seqlen, 2 * nk * dk + nv * dv), dtype = torch.float, device = device) * 0.25).bfloat16()
+    if channelwise:
+        # A distinct log decay per k channel; a headwise decay cannot reproduce this scan.
+        g = torch.randn((bsz, seqlen, nv, 1), device = device) * 0.2 - 1.0 + torch.linspace(-0.4, 0.4, dk, device = device)
+    else:
+        g = torch.randn((bsz, seqlen, nv), device = device) * 0.5 - 1.0
+    beta = torch.sigmoid(torch.randn((bsz, seqlen, nv), device = device)).bfloat16()
+    values, scales = quantize_pool(torch.randn((num_slots, 1, nv, dk, dv), device = device) * 0.05, bits,
+                                   rotate_h32 = rotate_h32)
+    assert scales.shape == (num_slots, 1, nv, dk // ext.GDN_K_SLICE_SIZE, dv)
+    slots = 2 * torch.arange(bsz, dtype = torch.int32, device = device) + 1
+    initial_state = dequantize_pool(values, scales, bits, rotate_h32 = False)
+    ref_out, ref_state = _torch_gated_delta_rule(mixed_qkv, g, beta, initial_state, slots, history, nk, nv, dk, dv,
+                                                rotate_qk = rotate_h32)
+    cuda_out, cuda_state, cuda_scales = _run_cuda_gated_delta_rule(
+        mixed_qkv, g, beta, values, slots, history, nk, nv, dk, dv, recurrent_scales = scales, state_format = bits,
+    )
+    output_state = dequantize_pool(cuda_state, cuda_scales, bits, rotate_h32 = False)
+    written = slots.long()
+    # Expand each slice scale to its 32 k elements to bound the per-element error.
+    slice_scale = cuda_scales[written].float().squeeze(1)[
+        ..., torch.arange(dk, device = device) // ext.GDN_K_SLICE_SIZE, :
+    ].unsqueeze(1)
+    level_error = slice_scale * (1.0 / ((1 << (bits - 1)) - 1))
+    torch.testing.assert_close(cuda_out, ref_out, rtol = 0.0, atol = CODEC_OUTPUT_STEPS * level_error.max().item())
+    assert ((output_state[written] - ref_state[written]).abs() <= CODEC_STATE_STEPS * level_error).all()
+    untouched = torch.ones(num_slots, dtype = torch.bool, device = device)
+    untouched[written] = False
+    assert torch.equal(cuda_state[untouched], values[untouched])
+    assert torch.equal(cuda_scales[untouched], scales[untouched])
+    if channelwise:
+        headwise_g = g.mean(dim = -1, keepdim = True).expand_as(g).contiguous()
+        headwise_out, _ = _torch_gated_delta_rule(mixed_qkv, headwise_g, beta, initial_state, None, False, nk, nv, dk, dv)
+        assert (headwise_out - cuda_out).abs().max().item() > 1e-3
+
+
+@pytest.mark.parametrize("bits,geometry,history,channelwise", PACKED_MATRIX)
+@torch.inference_mode()
+def test_cuda_recurrent_gated_delta_rule_packed_matches_torch(device, bits, geometry, history, channelwise):
+    _check_packed_recurrent_parity(device, bits, geometry, history, channelwise)
+
+
+REPLAY_SHAPES = [
+    (3, 9, 2, 4, 64, 64),
+    GEOMETRY_NK3_NV9_96,
+    GEOMETRY_NK16_NV32_96,
+    (2, 17, 4, 8, 128, 128),
+    (1, 65, 2, 8, 128, 128),
+    (1, 9, 4, 8, 256, 128),
+    (2, 9, 2, 4, 256, 256),
+]
+REPLAY_PARAMS = [
+    pytest.param(layers, FP32_STATE_FORMAT, REPLAY_KIND_GDN, *shape,
+                 id = f"fp32_{layers}layers_{shape[4]}x{shape[5]}")
+    for shape in REPLAY_SHAPES
+    for layers in (1, 3, 50)
+] + [
+    pytest.param(1, bits, kind, *shape,
+                 id = f"int{bits}_{shape[4]}x{shape[5]}_{'kda' if kind == REPLAY_KIND_KDA else 'gdn'}")
+    for bits, kind, shape in (
+        (DEFAULT_STATE_FORMAT, REPLAY_KIND_GDN, REPLAY_SHAPES[1]),
+        (MAX_SUPPORTED_STATE_BITS, REPLAY_KIND_KDA, REPLAY_SHAPES[3]),
+        (DEFAULT_STATE_FORMAT, REPLAY_KIND_GDN, REPLAY_SHAPES[5]),
+        (DEFAULT_STATE_FORMAT, REPLAY_KIND_KDA, REPLAY_SHAPES[6]),
+    )
+]
+
+
+LayerInputs = NamedTuple("LayerInputs", [
+    ("mixed_qkv", torch.Tensor), ("g", torch.Tensor), ("beta", torch.Tensor),
+    ("values", torch.Tensor), ("scales", torch.Tensor | None),
+])
+StatePair = NamedTuple("StatePair", [("values", torch.Tensor), ("scales", torch.Tensor | None)])
+
+
+@pytest.mark.parametrize(
+    "layers,state_format,kind,bsz,seqlen,num_k_heads,num_v_heads,k_head_dim,v_head_dim",
+    REPLAY_PARAMS,
+)
+@torch.inference_mode()
+def test_scan_replay_matches_kernel_prefix(
+    device, layers, state_format, kind, bsz, seqlen, num_k_heads, num_v_heads, k_head_dim, v_head_dim
+):
     """A speculative pass advances scratch rows from base rows; batched_scan_replay over the first p staged
     tokens of one batch row must leave the scratch row exactly as a p-token pass from the same base row does,
     for every prefix, with the jobs of several layers (own pools and inputs) in one launch. 50 layers spans
     two launches (REPLAY_MAX_JOBS)"""
     torch.manual_seed(7 + layers)
     qkv_dim = 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim
-    rr = bsz - 1   # the batch row replayed: the last one
-    L = []
+    replayed_batch_row = bsz - 1
+    layer_inputs = []
     for _ in range(layers):
         mixed_qkv = (torch.randn((bsz, seqlen, qkv_dim), dtype = torch.float, device = device) * 0.25).bfloat16()
-        g = torch.randn((bsz, seqlen, num_v_heads), dtype = torch.float, device = device) * 0.5 - 1.0
+        g = torch.randn((bsz, seqlen, num_v_heads, k_head_dim) if kind == REPLAY_KIND_KDA
+                        else (bsz, seqlen, num_v_heads), dtype = torch.float, device = device) * 0.5 - 1.0
         beta = torch.sigmoid(torch.randn((bsz, seqlen, num_v_heads), dtype = torch.float, device = device)).bfloat16()
-        pool = torch.randn((2 * bsz, 1, num_v_heads, k_head_dim, v_head_dim), dtype = torch.float, device = device) * 0.05
-        L.append((mixed_qkv, g, beta, pool))
-    slots = 2 * torch.arange(bsz, dtype = torch.int32, device = device) + 1   # scratch rows
-    slots_in = slots - 1                                                       # base rows
+        values = torch.randn((2 * bsz, 1, num_v_heads, k_head_dim, v_head_dim), device = device) * 0.05
+        if state_format_packed(state_format):
+            values, scales = quantize_pool(values, state_format, rotate_h32 = kind != REPLAY_KIND_KDA)
+        else:
+            scales = None
+        layer_inputs.append(LayerInputs(mixed_qkv, g, beta, values, scales))
+    original_states = [StatePair(layer.values, layer.scales) for layer in layer_inputs]
+    slots = 2 * torch.arange(bsz, dtype = torch.int32, device = device) + 1
+    slots_in = slots - 1
+    base_row, scratch_row = int(slots_in[replayed_batch_row]), int(slots[replayed_batch_row])
+    untouched_rows = torch.ones(2 * bsz, dtype = torch.bool, device = device)
+    untouched_rows[scratch_row] = False
+
     for prefix in sorted({1, 2, seqlen // 2, seqlen - 1, seqlen}):
-        if prefix < 1: continue
-        expect = []
-        for mixed_qkv, g, beta, pool in L:
-            ref = pool.clone()
-            out = torch.empty((bsz, prefix, num_v_heads, v_head_dim), dtype = torch.bfloat16, device = device)
-            ext.cuda_recurrent_gated_delta_rule(mixed_qkv[:, :prefix].contiguous(), g[:, :prefix].contiguous(),
-                                                beta[:, :prefix].contiguous(), ref, out, num_k_heads, num_v_heads,
-                                                k_head_dim, v_head_dim, slots, True, slots_in)
-            expect.append(ref)
+        expected_states = []
+        for layer in layer_inputs:
+            expected = StatePair(layer.values.clone(), None if layer.scales is None else layer.scales.clone())
+            kernel_out = torch.empty((bsz, prefix, num_v_heads, v_head_dim), dtype = torch.bfloat16, device = device)
+            ext.cuda_recurrent_gated_delta_rule(
+                layer.mixed_qkv[:, :prefix].contiguous(), layer.g[:, :prefix].contiguous(),
+                layer.beta[:, :prefix].contiguous(), expected.values, kernel_out, num_k_heads, num_v_heads,
+                k_head_dim, v_head_dim, slots, True, slots_in, expected.scales, state_format,
+            )
+            expected_states.append(expected)
+
         jobs = []
-        pools = []
-        for mixed_qkv, g, beta, pool in L:
-            p2 = pool.clone(); pools.append(p2)
-            rb = p2.stride(0) * 4
+        replayed_states = []
+        for layer in layer_inputs:
+            replayed = StatePair(layer.values.clone(), None if layer.scales is None else layer.scales.clone())
+            replayed_states.append(replayed)
+            row_bytes = replayed.values.stride(0) * replayed.values.element_size()
+            scale_ptr = replayed.scales.data_ptr() if replayed.scales is not None else 0
+            scale_row_bytes = (replayed.scales.stride(0) * replayed.scales.element_size()
+                               if replayed.scales is not None else 0)
             jobs.append(ext.ScanReplayJob(
-                mixed_qkv[rr].data_ptr(), g[rr].data_ptr(), beta[rr].data_ptr(),
-                p2.data_ptr() + int(slots_in[rr]) * rb, p2.data_ptr() + int(slots[rr]) * rb, 0, prefix))
-        ext.batched_scan_replay(jobs, torch.device(device).index, 0, num_k_heads, num_v_heads, k_head_dim, v_head_dim)
+                layer.mixed_qkv[replayed_batch_row].data_ptr(), layer.g[replayed_batch_row].data_ptr(),
+                layer.beta[replayed_batch_row].data_ptr(), replayed.values.data_ptr() + base_row * row_bytes,
+                replayed.values.data_ptr() + scratch_row * row_bytes, 0, prefix, 1,
+                scale_ptr + base_row * scale_row_bytes, scale_ptr + scratch_row * scale_row_bytes,
+            ))
+        ext.batched_scan_replay(jobs, torch.device(device).index, kind, num_k_heads, num_v_heads,
+                                k_head_dim, v_head_dim, state_format)
         torch.cuda.synchronize(device)
-        for p2, ref, (_, _, _, pool) in zip(pools, expect, L):
-            assert torch.equal(p2[int(slots[rr])], ref[int(slots[rr])]), f"prefix {prefix}: replayed row differs"
-            # Nothing else in the pool moved
-            mask = torch.ones(2 * bsz, dtype = torch.bool, device = device); mask[int(slots[rr])] = False
-            assert torch.equal(p2[mask], pool[mask])
+        for actual, expected, original in zip(replayed_states, expected_states, original_states):
+            assert torch.equal(actual.values[scratch_row], expected.values[scratch_row]), \
+                f"prefix {prefix}: state differs"
+            assert torch.equal(actual.values[untouched_rows], original.values[untouched_rows])
+            if actual.scales is not None:
+                assert torch.equal(actual.scales[scratch_row], expected.scales[scratch_row]), \
+                    f"prefix {prefix}: scales differ"
+                assert torch.equal(actual.scales[untouched_rows], original.scales[untouched_rows])
 
 
 @pytest.mark.parametrize(
@@ -338,7 +667,7 @@ def test_chunk_gated_delta_rule_matches_torch(
         k_head_dim,
         v_head_dim,
     )
-    cuda_out, cuda_state = _run_cuda_gated_delta_rule(
+    cuda_out, cuda_state, _ = _run_cuda_gated_delta_rule(
         mixed_qkv,
         g,
         beta,
@@ -357,19 +686,45 @@ def test_chunk_gated_delta_rule_matches_torch(
     torch.testing.assert_close(chunk_state, cuda_state[:, 0], rtol = 5e-2, atol = 5e-2)
 
 
+@pytest.mark.parametrize("channelwise", [False, True], ids = ["gdn_state", "kda_state"])
+@torch.inference_mode()
+def test_chunk_gated_delta_rule_packed_state(device, channelwise):
+    bits = MAX_SUPPORTED_STATE_BITS
+    nk, nv, dk, dv = 2, 4, 128, 128
+    rotate_h32 = not channelwise
+    torch.manual_seed(5679)
+    mixed_qkv = (torch.randn((1, 65, 2 * nk * dk + nv * dv), device = device) * 0.25).bfloat16()
+    g = torch.randn((1, 65, nv, dk) if channelwise else (1, 65, nv), device = device) * 0.5 - 1.0
+    beta = torch.sigmoid(torch.randn((1, 65, nv), device = device)).bfloat16()
+    values, scales = quantize_pool(
+        torch.randn((1, 1, nv, dk, dv), device = device) * 0.05, bits, rotate_h32 = rotate_h32
+    )
+    ref_out, ref_state = _torch_gated_delta_rule(
+        mixed_qkv, g, beta, dequantize_pool(values, scales, bits, rotate_h32 = rotate_h32), None, False,
+        nk, nv, dk, dv, rotate_qk = False,
+    )
+    state = RecurrentState(state_format = bits, state = values, scales = scales)
+    out = gated_delta_rule_fn(
+        mixed_qkv, beta, g, state, None, False, True, nk, nv, nk * dk, nv * dv, dk, dv, channelwise_g = channelwise,
+    )
+    torch.testing.assert_close(out, ref_out, rtol = 5e-2, atol = 5e-2)
+    torch.testing.assert_close(dequantize_pool(values, scales, bits, rotate_h32 = rotate_h32), ref_state,
+                               rtol = 1e-2, atol = 1e-2)
+    torch.testing.assert_close(scales, quantize_pool(ref_state, bits, rotate_h32 = rotate_h32)[1],
+                               rtol = 1e-2, atol = 1e-3)
+
+
 @pytest.mark.parametrize(
     "bsz,seqlen,num_k_heads,num_v_heads,k_head_dim,v_head_dim",
     [
-        (2, 9, 2, 4, 64, 64),        # generic kernel
-        (2, 9, 4, 8, 128, 128),      # 128 kernel
+        (2, 9, 2, 4, 64, 64),
+        (2, 9, 4, 8, 128, 128),
         (1, 9, 2, 4, 256, 256),      # generic, wide
     ],
 )
 @torch.inference_mode()
 def test_cuda_recurrent_gated_delta_rule_is_bit_reproducible(device, bsz, seqlen, num_k_heads, num_v_heads, k_head_dim, v_head_dim):
-    # The per-k-slice partial dot products used to be combined with shared-memory float atomics
-    # in arrival order; they are now reduced in a fixed order, so identical inputs give identical
-    # outputs and states
+    # Per-k-slice partial dot products are reduced in a fixed order.
     torch.manual_seed(99)
     qkv_dim = 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim
     mixed_qkv = (torch.randn((bsz, seqlen, qkv_dim), dtype = torch.float, device = device) * 0.25).bfloat16()
@@ -379,13 +734,14 @@ def test_cuda_recurrent_gated_delta_rule_is_bit_reproducible(device, bsz, seqlen
     slots = torch.arange(bsz, dtype = torch.int32, device = device) + 1
     runs = [_run_cuda_gated_delta_rule(mixed_qkv, g, beta, recurrent_state, slots, False,
                                        num_k_heads, num_v_heads, k_head_dim, v_head_dim) for _ in range(4)]
-    for out, state in runs[1:]:
+    for out, state, _ in runs[1:]:
         assert torch.equal(out, runs[0][0]) and torch.equal(state, runs[0][1])
 
 
 # Zero-size inputs: an empty batch, sequence or v-head axis (or v_head_dim = 0) takes no step: the state (all
-# slots and history entries) and the empty output are untouched. num_k_heads sets the GQA ratio and must be
-# positive; k_head_dim = 0 would l2-normalize empty q / k vectors and is rejected with the other k_head_dim rules
+# slots and history entries) and the empty output are untouched. The shared scan validator accepts nv = 0 and
+# dv = 0; invalid head counts or head dims are rejected before the no-op.
+# k_head_dim = 0 would l2-normalize empty q / k vectors and is rejected with the other k_head_dim rules.
 
 EMPTY_RULE_CASES = [
     # bsz, seqlen, nk, nv, dk, dv, history, slots, channelwise, error
@@ -393,12 +749,15 @@ EMPTY_RULE_CASES = [
     (0, 3, 2, 4, 32, 32, True, True, False, None),
     (2, 0, 2, 4, 32, 32, False, False, False, None),
     (2, 0, 2, 4, 32, 32, True, True, False, None),
-    (1, 0, 2, 4, 128, 128, False, True, False, None),          # the 128x128 kernel (v_split 4 at bsz 1)
+    (1, 0, 2, 4, 128, 128, False, True, False, None),
     (1, 0, 1, 2, 128, 128, True, True, True, None),            # channelwise (KDA) decay
     (2, 1, 2, 0, 32, 32, False, False, False, None),
+    (2, 1, 2, 0, 32, 32, True, True, False, None),
     (2, 1, 2, 4, 32, 0, False, False, False, None),
     (2, 1, 0, 0, 32, 32, False, False, False, "num_k_heads must be positive"),
+    (2, 1, 2, 3, 32, 32, False, False, False, "num_v_heads must be divisible by num_k_heads"),
     (2, 1, 2, 4, 0, 32, False, False, False, "k_head_dim must be a positive multiple of 32"),
+    (2, 1, 2, 4, 32, 288, False, False, False, "head dims must be <= 256"),
 ]
 
 
@@ -443,3 +802,147 @@ def test_rejects_non_contiguous(device, which):
     with pytest.raises(RuntimeError, match = "must be contiguous"):
         ext.cuda_recurrent_gated_delta_rule(t["mixed_qkv"], t["g"], t["beta"], t["state"], t["out"], nk, nv, dk, dv,
                                             None, False)
+
+
+INVALID_FORMAT_ERROR = re.escape("state_format must be fp32 (0), fp16 (1), or a packed width")
+K_HEAD_DIM_ERROR = re.escape("k_head_dim must be a positive multiple of 32")
+HEAD_DIMS_ERROR = re.escape("head dims must be <= 256")
+MISSING_SCALES_ERROR = re.escape("packed recurrent state requires recurrent_scales")
+STATE_DTYPE_ERROR = re.escape(f"recurrent_state dtype must match state_format {DEFAULT_STATE_FORMAT}")
+PACKED_STATE_SHAPE_ERROR = re.escape("packed recurrent_state must be [num_rows, 1, num_v_heads, dk / 32, bits, v_head_dim, 4]")
+PACKED_SCALES_SHAPE_ERROR = re.escape("recurrent_scales must be [num_rows, 1, num_v_heads, dk / 32, v_head_dim]")
+MAMBA2_ERROR = re.escape("packed recurrent state requires a non-Mamba2 layer")
+V_LANES_ERROR = re.escape("1 <= v_head_dim <= 32 requires k_head_dim <= 128")
+
+
+@pytest.mark.parametrize("state_format", [FP32_STATE_FORMAT, FP16_STATE_FORMAT, DEFAULT_STATE_FORMAT],
+                         ids = ["fp32", "fp16", "int12"])
+@pytest.mark.parametrize("history", [False, True])
+@pytest.mark.parametrize("channelwise", [False, True])
+@torch.inference_mode()
+def test_zero_v_extent_high_k_head_dim_is_noop(device, state_format, history, channelwise):
+    bsz, seqlen, nk, nv, dk, dv = 2, 1, 2, 4, 160, 0
+    qkv = torch.zeros((bsz, seqlen, 2 * nk * dk + nv * dv), dtype = torch.bfloat16, device = device)
+    g = torch.zeros((bsz, seqlen, nv, dk) if channelwise else (bsz, seqlen, nv), dtype = torch.float, device = device)
+    beta = torch.zeros((bsz, seqlen, nv), dtype = torch.bfloat16, device = device)
+    out = torch.empty((bsz, seqlen, nv, dv), dtype = torch.bfloat16, device = device)
+    rows = 2 * bsz + 2
+    slots = (2 * torch.arange(bsz, dtype = torch.int32, device = device)) if history else None
+    if state_format_packed(state_format):
+        state = torch.zeros((rows, 1, nv, dk // ext.GDN_K_SLICE_SIZE, state_format, dv, 4),
+                            dtype = torch.int8, device = device)
+        scales = torch.zeros((rows, 1, nv, dk // ext.GDN_K_SLICE_SIZE, dv), dtype = torch.half, device = device)
+    else:
+        state = torch.zeros((rows, 1, nv, dk, dv),
+                            dtype = torch.float if state_format == FP32_STATE_FORMAT else torch.half, device = device)
+        scales = None
+    state0 = state.clone()
+    ext.cuda_recurrent_gated_delta_rule(
+        qkv, g, beta, state, out, nk, nv, dk, dv, slots, history, slots + 1 if history else None, scales, state_format,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(state, state0)
+
+
+GPU_REJECT_CASES = [
+    pytest.param("dropped", FP32_STATE_FORMAT, 160, 1, False, None, V_LANES_ERROR, id = "dropped_fp32_dv1"),
+    pytest.param("dropped", FP32_STATE_FORMAT, 160, 32, False, None, V_LANES_ERROR, id = "dropped_fp32_dv32"),
+    pytest.param("dropped", FP16_STATE_FORMAT, 160, 1, False, None, V_LANES_ERROR, id = "dropped_fp16_dv1"),
+    pytest.param("dropped", FP16_STATE_FORMAT, 160, 32, False, None, V_LANES_ERROR, id = "dropped_fp16_dv32"),
+    pytest.param("dropped", DEFAULT_STATE_FORMAT, 160, 1, False, None, V_LANES_ERROR, id = "dropped_int12_dv1"),
+    pytest.param("dropped", DEFAULT_STATE_FORMAT, 160, 32, False, None, V_LANES_ERROR, id = "dropped_int12_dv32"),
+    pytest.param("config", MIN_SUPPORTED_STATE_BITS - 1, 128, 128, False, torch.int8,
+                 INVALID_FORMAT_ERROR, id = "width_below"),
+    pytest.param("config", MAX_SUPPORTED_STATE_BITS + 1, 128, 128, False, torch.int8,
+                 INVALID_FORMAT_ERROR, id = "width_above"),
+    pytest.param("config", DEFAULT_STATE_FORMAT, 48, 48, False, torch.int8,
+                 K_HEAD_DIM_ERROR, id = "dk_not_32_divisible"),
+    pytest.param("config", DEFAULT_STATE_FORMAT, 288, 32, False, torch.int8,
+                 HEAD_DIMS_ERROR, id = "dk_out_of_envelope"),
+    pytest.param("config", DEFAULT_STATE_FORMAT, 128, 257, False, torch.int8,
+                 HEAD_DIMS_ERROR, id = "dv_out_of_envelope"),
+    pytest.param("config", DEFAULT_STATE_FORMAT, 96, 96, True, torch.int8,
+                 MISSING_SCALES_ERROR, id = "missing_scales"),
+    pytest.param("config", DEFAULT_STATE_FORMAT, 128, 128, False, torch.int16,
+                 STATE_DTYPE_ERROR, id = "wrong_dtype"),
+    pytest.param("flat_state", DEFAULT_STATE_FORMAT, 128, 128, False, torch.int8,
+                 PACKED_STATE_SHAPE_ERROR, id = "flat_state_shape"),
+    pytest.param("flat_scales", DEFAULT_STATE_FORMAT, 128, 128, False, torch.int8,
+                 PACKED_SCALES_SHAPE_ERROR, id = "flat_scales_shape"),
+    pytest.param("mamba2_replay", DEFAULT_STATE_FORMAT, 128, 128, False, torch.int8,
+                 MAMBA2_ERROR, id = "mamba2_replay"),
+]
+
+
+@pytest.mark.parametrize("kind,state_format,dk,dv,missing_scales,state_dtype,error", GPU_REJECT_CASES)
+@torch.inference_mode()
+def test_packed_state_gpu_rejections(device, kind, state_format, dk, dv, missing_scales, state_dtype, error):
+    nk, nv = 2, 4
+    slices = dk // ext.GDN_K_SLICE_SIZE
+    packed = state_format_packed(state_format)
+    bsz, seqlen = (1, 1) if kind == "dropped" else (1, 3)
+    mixed_qkv = torch.randn((bsz, seqlen, 2 * nk * dk + nv * dv), device = device).bfloat16()
+    out = torch.empty((bsz, seqlen, nv, dv), dtype = torch.bfloat16, device = device)
+    g = -torch.rand((bsz, seqlen, nv), device = device)
+    beta = torch.rand((bsz, seqlen, nv), device = device).bfloat16()
+
+    def tensors(rows):
+        if kind == "dropped" and not packed:
+            dtype = torch.float if state_format == FP32_STATE_FORMAT else torch.half
+            return torch.zeros((rows, 1, nv, dk, dv), dtype = dtype, device = device), None
+        if kind == "flat_state":
+            return (torch.zeros((rows, 1, nv, dv, dk * state_format // 8), dtype = torch.int8, device = device),
+                    torch.zeros((rows, 1, nv, slices, dv), dtype = torch.half, device = device))
+        values = torch.zeros((rows, 1, nv, slices, state_format, dv, 4),
+                             dtype = state_dtype if state_dtype is not None else torch.int8, device = device)
+        if kind == "flat_scales":
+            return values, torch.zeros((rows, 1, nv, dv, slices), dtype = torch.half, device = device)
+        scales = None if missing_scales else torch.zeros((rows, 1, nv, slices, dv), dtype = torch.half, device = device)
+        return values, scales
+
+    if kind == "mamba2_replay":
+        values, scales = tensors(2)
+        job = ext.ScanReplayJob(
+            g.data_ptr(), g.data_ptr(), beta.data_ptr(), values.data_ptr(), values[1].data_ptr(), g.data_ptr(),
+            1, 1, scales.data_ptr(), scales[1].data_ptr(),
+        )
+        call = lambda: ext.batched_scan_replay([job], device.index, 1, nk, nv, dk, dv, state_format)
+    else:
+        values, scales = tensors(bsz if kind == "dropped" else 2)
+        call = lambda: ext.cuda_recurrent_gated_delta_rule(
+            mixed_qkv, g, beta, values, out, nk, nv, dk, dv, None, False, None, scales, state_format
+        )
+    with pytest.raises(RuntimeError, match = error):
+        call()
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("nk,nv,dk,dv,error", [
+    pytest.param(2, 4, 32, 128, None, id = "gdn_32"),
+    pytest.param(2, 4, 96, 160, None, id = "gdn_96"),
+    pytest.param(2, 4, 128, 128, None, id = "gdn_128"),
+    pytest.param(2, 4, 256, 128, None, id = "gdn_256"),
+    pytest.param(2, 4, 128, 32, None, id = "dv32_k128"),
+    pytest.param(2, 4, 160, 33, None, id = "dv33_k160"),
+    pytest.param(2, 4, 160, 0, None, id = "dv_zero_k160_noop"),
+    pytest.param(2, 4, 128, 0, None, id = "dv_zero_noop"),
+    pytest.param(2, 0, 128, 128, None, id = "nv_zero_valid_geometry"),
+    pytest.param(2, 4, 48, 48, K_HEAD_DIM_ERROR, id = "dk_not_32_divisible"),
+    pytest.param(2, 4, 288, 32, HEAD_DIMS_ERROR, id = "dk_over_256"),
+    pytest.param(2, 4, 128, 288, HEAD_DIMS_ERROR, id = "dv_over_256"),
+    pytest.param(2, 4, 160, 32, V_LANES_ERROR, id = "dv32_k160_dropped"),
+    pytest.param(2, 4, 160, 1, V_LANES_ERROR, id = "dv1_k160_dropped"),
+    pytest.param(0, 4, 128, 128, re.escape("num_k_heads must be positive"), id = "nk_zero"),
+    pytest.param(2, 0, 48, 128, K_HEAD_DIM_ERROR, id = "nv_zero_bad_dk"),
+    pytest.param(2, -4, 128, 128, re.escape("num_v_heads must not be negative"), id = "nv_negative"),
+    pytest.param(2, 3, 128, 128, re.escape("num_v_heads must be divisible by num_k_heads"),
+                 id = "nv_not_divisible"),
+    pytest.param(2, 4, 128, -32, re.escape("v_head_dim must not be negative"), id = "dv_negative"),
+])
+def test_gdn_scan_geometry_check(nk, nv, dk, dv, error):
+    if error is None:
+        ext.check_gdn_scan_geometry(nk, nv, dk, dv)
+    else:
+        with pytest.raises(RuntimeError, match = error):
+            ext.check_gdn_scan_geometry(nk, nv, dk, dv)
+

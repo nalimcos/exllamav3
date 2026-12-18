@@ -21,8 +21,11 @@ import types
 import pytest
 import torch
 
+from exllamav3.cache.cache import (
+    DEFAULT_STATE_FORMAT, FP32_STATE_FORMAT, FP16_STATE_FORMAT, state_format_packed)
 from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.modules.gated_delta_net import _rewind_layers
+from testlib.gdn import quantize_pool
 
 CONV1D_MAX_K = 16
 
@@ -115,20 +118,21 @@ def test_batched_conv_rewind_rejects_large_cdim(device):
 
 # GDNLayerState: the conv rewind against a torch reference, the replay against a kernel pass over the prefix
 
-def _layer_state(device, num_slots, max_history, fdim, k, nv, dk, dv, nk = None, state_dtype = torch.float):
+def _layer_state(device, num_slots, max_history, fdim, k, nv, dk, dv, nk = None, state_format = FP32_STATE_FORMAT):
     from exllamav3.modules.gated_delta_net import GDNLayerState
     module = types.SimpleNamespace(
-        fdim_qkv = fdim,
-        conv_kernel_size = k,
-        num_k_heads = nk or nv,
-        num_v_heads = nv,
-        k_head_dim = dk,
-        v_head_dim = dv,
+        fdim_qkv = fdim, conv_kernel_size = k, num_k_heads = nk or nv, num_v_heads = nv,
+        k_head_dim = dk, v_head_dim = dv,
     )
-    ls = GDNLayerState(module, num_slots, max_history, cache_id = 0, state_dtype = state_dtype)
+    ls = GDNLayerState(module, num_slots, max_history, cache_id = 0, state_format = state_format)
     ls.alloc(device)
     ls.conv_state.copy_(torch.randn(ls.conv_state.shape, device = device))
-    ls.recurrent_state.normal_()
+    if state_format_packed(state_format):
+        values, scales = quantize_pool(
+            torch.randn((ls.recurrent_state.shape[0], 1, nv, dk, dv), device = device) * 0.05, state_format)
+        ls.recurrent_state.copy_(values); ls.recurrent_scales.copy_(scales)
+    else:
+        ls.recurrent_state.normal_()
     return ls
 
 
@@ -170,37 +174,49 @@ def test_gdn_layer_state_conv_rewind_matches_reference(device, max_history):
         _rewind_layers([a], 0, 4, 4, 0, a.spec_shape, 0, 1)
 
 
-@pytest.mark.parametrize("state_dtype", [torch.float, torch.half], ids = ["fp32_state", "fp16_state"])
+@pytest.mark.parametrize("state_format,dk,dv", [
+    pytest.param(FP32_STATE_FORMAT, 64, 64, id = "fp32_state_64x64"),
+    pytest.param(FP16_STATE_FORMAT, 64, 64, id = "fp16_state_64x64"),
+    pytest.param(DEFAULT_STATE_FORMAT, 128, 128, id = f"int{DEFAULT_STATE_FORMAT}_state_128x128"),
+    pytest.param(DEFAULT_STATE_FORMAT, 96, 96, id = f"int{DEFAULT_STATE_FORMAT}_state_96x96"),
+])
 @pytest.mark.parametrize("max_history", [3, 64])
 @pytest.mark.parametrize("bsz", [1, 3])
 @torch.inference_mode()
-def test_gdn_layer_state_replay(device, max_history, bsz, state_dtype):
+def test_gdn_layer_state_replay(device, max_history, bsz, state_format, dk, dv):
     # A speculative pass of max_history + 1 tokens writes its scan inputs into the staged views; every batch row
     # and every prefix then replays to the state a prefix-length pass from the same base row produces
-    nk, nv, dk, dv, fdim = 2, 4, 64, 64, 2 * 2 * 64 + 4 * 64
+    nk, nv = 2, 4
+    fdim = 2 * nk * dk + nv * dv
     seqlen = max_history + 1
-    ls = _layer_state(device, bsz, max_history, fdim, 4, nv, dk, dv, nk = nk, state_dtype = state_dtype)
+    ls = _layer_state(device, bsz, max_history, fdim, 4, nv, dk, dv, nk = nk, state_format = state_format)
     conv_out, beta, g = ls.staged_views(bsz, seqlen)
     conv_out.copy_((torch.randn(conv_out.shape, device = device) * 0.25).bfloat16())
     beta.copy_(torch.sigmoid(torch.randn(beta.shape, device = device)).bfloat16())
     g.copy_(torch.randn(g.shape, device = device) * 0.5 - 1.0)
     pool0 = ls.recurrent_state.clone()
+    scales0 = ls.recurrent_scales.clone() if ls.recurrent_scales is not None else None
     for row in range(bsz):
         for parity in (0, 1):
             base, scratch = 2 * row + parity, 2 * row + 1 - parity
             for prefix in sorted({1, seqlen // 2, seqlen - 1}):
-                expect = pool0.clone()
+                expect, expect_scales = pool0.clone(), None if scales0 is None else scales0.clone()
                 out = torch.empty((1, prefix, nv, dv), dtype = torch.bfloat16, device = device)
                 ext.cuda_recurrent_gated_delta_rule(
                     conv_out[row : row + 1, :prefix].contiguous(), g[row : row + 1, :prefix].contiguous(),
                     beta[row : row + 1, :prefix].contiguous(), expect, out, nk, nv, dk, dv,
                     torch.tensor([scratch], dtype = torch.int32, device = device), True,
-                    torch.tensor([base], dtype = torch.int32, device = device))
+                    torch.tensor([base], dtype = torch.int32, device = device), expect_scales, state_format)
                 ls.recurrent_state.copy_(pool0)
+                if scales0 is not None:
+                    ls.recurrent_scales.copy_(scales0)
                 _rewind_layers([ls], row, seqlen - 1, seqlen - prefix, row, (bsz, seqlen, 1), base, scratch)
                 torch.cuda.synchronize(device)
                 assert torch.equal(ls.recurrent_state, expect), (row, parity, prefix)
                 assert torch.equal(ls.recurrent_state[base], pool0[base])
+                if scales0 is not None:
+                    assert torch.equal(ls.recurrent_scales, expect_scales), (row, parity, prefix)
+                    assert torch.equal(ls.recurrent_scales[base], scales0[base])
     with pytest.raises(AssertionError):
         _rewind_layers([ls], 0, seqlen - 2, 1, 0, (bsz, seqlen - 1, 1), 0, 1)   # staged shape mismatch
     with pytest.raises(AssertionError):
@@ -238,9 +254,9 @@ def test_gdn_layer_state_replay_token_major(device, bsz):
         tm.staged_step_views(bsz, 2)   # a step must continue the staged pass
 
 
-def _staged_layer(device, num_slots, bsz, seqlen, nk, nv, dk, dv, state_dtype):
+def _staged_layer(device, num_slots, bsz, seqlen, nk, nv, dk, dv, state_format):
     # A layer state with random staged inputs of a (bsz, seqlen) pass
-    ls = _layer_state(device, num_slots, seqlen - 1, 2 * nk * dk + nv * dv, 4, nv, dk, dv, nk = nk, state_dtype = state_dtype)
+    ls = _layer_state(device, num_slots, seqlen - 1, 2 * nk * dk + nv * dv, 4, nv, dk, dv, nk = nk, state_format = state_format)
     for t, scale, shift in zip(ls.staged_views(bsz, seqlen), (0.25, 0.1, 0.5), (0.0, 0.5, -1.0)):
         t.copy_(torch.randn(t.shape, device = device) * scale + shift)
     return ls
@@ -248,9 +264,9 @@ def _staged_layer(device, num_slots, bsz, seqlen, nk, nv, dk, dv, state_dtype):
 
 @torch.inference_mode()
 def test_rewind_layers_mixed_geometries(device):
-    # One call over layers of two geometries and both state dtypes, more than a launch's worth of one of them, leaves
+    # One call over layers of two geometries and both state formats, more than a launch's worth of one of them, leaves
     # every layer exactly where a call over that layer alone does
-    specs = [(2, 4, 64, 64, torch.half)] * 50 + [(2, 4, 64, 64, torch.float)] * 2 + [(4, 8, 128, 128, torch.half)] * 2
+    specs = [(2, 4, 64, 64, FP16_STATE_FORMAT)] * 50 + [(2, 4, 64, 64, FP32_STATE_FORMAT)] * 2 + [(4, 8, 128, 128, FP16_STATE_FORMAT)] * 2
     layers = [_staged_layer(device, 2, 2, 5, *spec) for spec in specs[::-1]]
     alone = [_staged_layer(device, 2, 2, 5, *spec) for spec in specs[::-1]]
     for a, b in zip(layers, alone):
@@ -272,7 +288,7 @@ def test_rewind_layers_mixed_geometries(device):
 def test_rewind_layers_follow_reallocation(device):
     # The stored addresses are dropped with the buffers: a rewind after free() and alloc() acts on the new ones. The
     # old buffers are held, so that the allocator cannot hand the same addresses out again
-    ls = _staged_layer(device, 1, 1, 5, 2, 4, 64, 64, torch.half)
+    ls = _staged_layer(device, 1, 1, 5, 2, 4, 64, 64, FP16_STATE_FORMAT)
     _rewind_layers([ls], 0, 4, 2, 0, (1, 5, 1), 0, 1)
     held = ls._tensors()
     ls.free()
